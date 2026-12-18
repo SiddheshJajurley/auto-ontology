@@ -22,6 +22,7 @@ _MODULE = "auto_ontology.semantic.extension_tables"
 def _row(
     name: str,
     *,
+    pk_column: str = "id",
     values: str | None = None,
     attribute_ids: list[str] | None = None,
     protected: bool = False,
@@ -32,15 +33,15 @@ def _row(
         "schema_id": "dw",
         "schema_name": "dw",
         "description": None,
-        "pk_column_id": f"c:{name}.id",
-        "pk_column": "id",
+        "pk_column_id": f"c:{name}.{pk_column}",
+        "pk_column": pk_column,
         "data_type": "text",
         "distinct_values": values,
         "attribute_ids": attribute_ids
         if attribute_ids is not None
-        else [f"a:{name}.id"],
+        else [f"a:{name}.{pk_column}"],
         "protected": protected,
-        "key_attribute_id": f"a:{name}.id",
+        "key_attribute_id": f"a:{name}.{pk_column}",
     }
 
 
@@ -60,6 +61,51 @@ def test_shortlist_offers_a_parent_whose_name_the_table_adds_to() -> None:
     candidates = [table, _row("customers"), _row("profile_customer_history")]
 
     assert _names(shortlist_parents(table, candidates, {})) == ["customers"]
+
+
+def test_shortlist_refuses_child_own_entity_key_for_added_name_match() -> None:
+    table = _row("driverStandings", pk_column="driverStandingsId", values="[1, 2, 3]")
+    parent = _row("drivers", pk_column="driverId", values="[1, 2, 3, 4]")
+
+    assert shortlist_parents(table, [table, parent], {}) == []
+
+
+def test_shortlist_keeps_parent_named_key_for_added_name_match() -> None:
+    table = _row("customer_profile", pk_column="customer_id")
+    parent = _row("customers", pk_column="id")
+
+    assert _names(shortlist_parents(table, [table, parent], {})) == ["customers"]
+
+
+def test_shortlist_rejects_generic_id_against_generic_id() -> None:
+    table = _row("customer_profile", pk_column="id")
+    parent = _row("customers", pk_column="id")
+
+    assert shortlist_parents(table, [table, parent], {}) == []
+
+
+def test_shortlist_rejects_generic_child_id_against_named_parent_key() -> None:
+    table = _row("customer_profile", pk_column="id")
+    parent = _row("customers", pk_column="customerId")
+
+    assert shortlist_parents(table, [table, parent], {}) == []
+
+
+def test_shortlist_value_evidence_overrides_key_name_guard() -> None:
+    table = _row("customer_profile", pk_column="profile_id", values='["C-100", "C-200"]')
+    parent = _row("customers", pk_column="customerId", values='["C-100", "C-200", "C-300"]')
+
+    (picked,) = shortlist_parents(table, [table, parent], {})
+
+    assert picked["table_name"] == "customers"
+    assert picked["values_contained"] is True
+
+
+def test_shortlist_same_entity_name_match_does_not_need_key_name_evidence() -> None:
+    table = _row("dim_customer", pk_column="profile_id")
+    parent = _row("customers", pk_column="customerId")
+
+    assert _names(shortlist_parents(table, [table, parent], {})) == ["customers"]
 
 
 def test_shortlist_offers_a_parent_whose_key_values_hold_the_tables() -> None:
@@ -143,6 +189,29 @@ def test_resolve_points_a_confirmed_extension_at_its_parent() -> None:
         rationale="dimension over customers",
     )
     embedder.vdb.delete_by_id.assert_called_once_with("a:dim_customer.id")
+
+
+def test_resolve_does_not_call_llm_or_demote_pk_to_pk_false_positive() -> None:
+    rows = [
+        _row("drivers", pk_column="driverId", values="[1, 2, 3, 4]", protected=True),
+        _row("driverStandings", pk_column="driverStandingsId", values="[1, 2, 3]"),
+    ]
+    embedder = MagicMock()
+    with (
+        patch(f"{_MODULE}.fetch_extension_candidates", return_value=rows),
+        patch(f"{_MODULE}.fetch_table_families", return_value=[]),
+        patch(f"{_MODULE}.fetch_family_candidates", return_value=[]),
+        patch(f"{_MODULE}.get_llm_client") as get_llm,
+        patch(f"{_MODULE}.invoke_with_structured_output") as invoke,
+        patch(f"{_MODULE}.demote_extension_key") as demote,
+    ):
+        count = resolve_extension_tables("warehouse", embedder)
+
+    assert count == 0
+    get_llm.assert_not_called()
+    invoke.assert_not_called()
+    demote.assert_not_called()
+    embedder.vdb.delete_by_id.assert_not_called()
 
 
 def test_resolve_skips_an_extension_whose_edge_is_refused() -> None:
