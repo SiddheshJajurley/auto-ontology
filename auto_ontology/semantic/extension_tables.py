@@ -65,6 +65,9 @@ _AFFIX_TOKENS = frozenset(
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 
+#: Generic key labels do not identify an entity on their own.
+_GENERIC_KEY_TOKENS = frozenset({"id", "pk", "key"})
+
 _SYSTEM_PROMPT = """\
 You are a database schema expert. You will be given a table keyed by a single \
 primary-key column and a list of candidate tables, each prefixed with its \
@@ -114,6 +117,21 @@ def _name_rank(table: dict[str, Any], parent: dict[str, Any]) -> int | None:
     return None
 
 
+def _key_names_parent_entity(table: dict[str, Any], parent: dict[str, Any]) -> bool:
+    """Whether the child's key names the parent's entity, not just a generic ID.
+
+    customer_id over customers.id is discriminative. id over id (or
+    customerId) is not: generic key labels carry no entity identity, even
+    when they occur in the parent's key name.
+    """
+    allowed = (
+        set(_core_tokens(parent["table_name"]))
+        | set(_core_tokens(parent["pk_column"]))
+    ) - _GENERIC_KEY_TOKENS
+    tokens = set(_core_tokens(table["pk_column"])) - _GENERIC_KEY_TOKENS
+    return bool(tokens) and tokens <= allowed
+
+
 def _values_contained(table: dict[str, Any], parent: dict[str, Any]) -> bool:
     """Whether *parent*'s key values hold *table*'s, by stored values only.
 
@@ -152,8 +170,10 @@ def shortlist_parents(
     *candidates* are rows of ``fetch_extension_candidates``; *families* maps a
     table id to its ``(family_id, base_name)`` memberships. A candidate is kept
     when its name holds the same entity as *table*'s, or adds nothing *table*'s
-    lacks, or when its key's values hold *table*'s. The table itself and its
-    twins in other term families never are.
+    lacks, or when its key's values hold *table*'s. An added-name match with
+    no value evidence also needs a child key that names the parent's entity;
+    generic labels such as id are not identity evidence. The table itself and
+    its twins in other term families never are.
     """
     ranked: list[tuple[int, int, str, dict[str, Any]]] = []
     for parent in candidates:
@@ -164,6 +184,12 @@ def shortlist_parents(
         name_rank = _name_rank(table, parent)
         by_values = _values_contained(table, parent)
         if name_rank is None and not by_values:
+            continue
+        if (
+            name_rank == 1
+            and not by_values
+            and not _key_names_parent_entity(table, parent)
+        ):
             continue
         ranked.append(
             (
